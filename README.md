@@ -1,3 +1,16 @@
+# Electrical Wiring Test Build
+
+This branch packages the work in
+[HvTcCore/swQolSuite PR #11](https://github.com/HvTcCore/swQolSuite/pull/11)
+for public testing. It includes Electrical Wiring tools, shared Logic connection
+Undo/Redo, and the Logic Filter. This is an unofficial pre-release: save your
+vehicle before injecting or ejecting, and expect that Stormworks updates may
+break native hooks.
+
+Download the current test package from the
+[holger967/swQolSuite Releases](https://github.com/holger967/swQolSuite/releases)
+page.
+
 # Attention, this is an [unofficial] repository of the program!
 
 A copy of the repository was created in case the original repository was deleted, as well as for the probable support of the program in a working state

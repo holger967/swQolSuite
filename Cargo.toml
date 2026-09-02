@@ -1,7 +1,7 @@
 [package]
 name = "swqols"
-version = "0.2.3-XG.2"
-repository = "https://github.com/HvTcCore/swQolSuite"
+version = "0.2.3-XG.2-test.1"
+repository = "https://github.com/holger967/swQolSuite"
 authors = ["PieKing1215", "HvTcCore"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
