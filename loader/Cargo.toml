@@ -1,0 +1,15 @@
+[package]
+name = "dinput8"
+version = "0.1.0"
+description = "EXPERIMENTAL: loads swqols.dll automatically when Stormworks starts"
+license = "MIT OR Apache-2.0"
+edition = "2021"
+
+# Built on its own, not as part of the swqols package.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
