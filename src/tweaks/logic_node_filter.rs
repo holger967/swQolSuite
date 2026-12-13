@@ -1053,22 +1053,6 @@ fn pick_status(mode: u8) -> &'static str {
     }
 }
 
-fn wire_mode_label(mode: u8) -> &'static str {
-    match mode {
-        WIRES_CONTEXT => "Wires: Touch",
-        WIRES_ALL => "Wires: All",
-        _ => "Wires: Both",
-    }
-}
-
-const fn next_wire_mode(mode: u8) -> u8 {
-    match mode {
-        WIRES_FILTERED => WIRES_CONTEXT,
-        WIRES_CONTEXT => WIRES_ALL,
-        _ => WIRES_FILTERED,
-    }
-}
-
 fn clear_types() {
     if let Ok(mut selected) = SELECTED_TYPES.lock() {
         selected.clear();
@@ -1299,49 +1283,13 @@ impl LogicNodeFilterTweak {
             ui,
             "Clear visible types, pinned parts and connection-state filtering.",
         );
-        let wire_mode = WIRE_MODE.load(Ordering::Acquire);
-        let wire_label = wire_mode_label(wire_mode);
-        let style = ui.clone_style();
-        let wire_button_width = ui.calc_text_size(wire_label)[0] + style.frame_padding[0] * 2.0;
-        let wire_button_x = ui.window_content_region_max()[0] - wire_button_width;
-        ui.same_line_with_pos(wire_button_x);
-        if ui.small_button(format!("{wire_label}##logic_filter_wire_mode")) {
-            WIRE_MODE.store(next_wire_mode(wire_mode), Ordering::Release);
-        }
-        help_tip(
-            ui,
-            "Click to cycle wire visibility: Both = both endpoint nodes are visible; Touch = at least one endpoint is visible; All = every wire is visible.",
-        );
 
         ui.separator();
         let selected_types = SELECTED_TYPES
             .lock()
             .map_or_else(|_| Vec::new(), |types| types.clone());
         ui.text(format!("Visible Part Types ({})", selected_types.len()));
-        let mut remove_type = None;
-        for (index, selected) in selected_types.iter().enumerate() {
-            let sample = selected.sample;
-            ui.text(part_label(selected.name.as_deref(), index + 1));
-            help_tip(
-                ui,
-                &format!(
-                    "Selected from node at ({},{},{}).",
-                    sample.x, sample.y, sample.z
-                ),
-            );
-            ui.same_line();
-            if ui.small_button(format!("X##remove_logic_filter_type_{index}")) {
-                remove_type = Some(index);
-            }
-            help_tip(ui, "Remove this part type from the visible set.");
-        }
-        if let Some(index) = remove_type {
-            if let Ok(mut types) = SELECTED_TYPES.lock() {
-                if index < types.len() {
-                    types.remove(index);
-                }
-            }
-        }
+        ui.same_line();
         ui.disabled(!self.enabled, || {
             let mode = PICK_MODE.load(Ordering::Acquire);
             let replace_label = if mode == PICK_REPLACE_TYPES {
@@ -1373,6 +1321,77 @@ impl LogicNodeFilterTweak {
             );
         });
 
+        let mut remove_type = None;
+        for (index, selected) in selected_types.iter().enumerate() {
+            let sample = selected.sample;
+            ui.text(part_label(selected.name.as_deref(), index + 1));
+            help_tip(
+                ui,
+                &format!(
+                    "Selected from node at ({},{},{}).",
+                    sample.x, sample.y, sample.z
+                ),
+            );
+            ui.same_line();
+            if ui.small_button(format!("X##remove_logic_filter_type_{index}")) {
+                remove_type = Some(index);
+            }
+            help_tip(ui, "Remove this part type from the visible set.");
+        }
+        if let Some(index) = remove_type {
+            if let Ok(mut types) = SELECTED_TYPES.lock() {
+                if index < types.len() {
+                    types.remove(index);
+                }
+            }
+        }
+
+        ui.separator();
+        // Line up both option rows after the longer of their two labels.
+        let options_x =
+            ui.calc_text_size("Connection State")[0] + ui.clone_style().item_spacing[0] * 2.0;
+        ui.text("Connection State");
+        ui.same_line_with_pos(options_x);
+        let mut connectivity = CONNECTIVITY.load(Ordering::Acquire);
+        ui.radio_button("Any", &mut connectivity, CONNECTIVITY_ANY);
+        help_tip(ui, "Show nodes whether or not they currently have a wire.");
+        ui.same_line();
+        ui.radio_button("Connected", &mut connectivity, CONNECTIVITY_CONNECTED);
+        help_tip(
+            ui,
+            "Show only nodes used by at least one current Logic connection.",
+        );
+        ui.same_line();
+        ui.radio_button("Unconnected", &mut connectivity, CONNECTIVITY_UNCONNECTED);
+        help_tip(
+            ui,
+            "Show only nodes that currently have no Logic connection.",
+        );
+        CONNECTIVITY.store(connectivity, Ordering::Release);
+
+        ui.text("Wires");
+        ui.same_line_with_pos(options_x);
+        let mut wire_mode = WIRE_MODE.load(Ordering::Acquire);
+        ui.radio_button("Both ends", &mut wire_mode, WIRES_FILTERED);
+        help_tip(
+            ui,
+            "Show a wire only when the nodes at both of its ends are visible.",
+        );
+        ui.same_line();
+        ui.radio_button("Either end", &mut wire_mode, WIRES_CONTEXT);
+        help_tip(
+            ui,
+            "Show a wire when at least one of its end nodes is visible.",
+        );
+        ui.same_line();
+        ui.radio_button("All##logic_filter_wires", &mut wire_mode, WIRES_ALL);
+        help_tip(
+            ui,
+            "Show every wire. The filters above then only hide nodes, not wires.",
+        );
+        WIRE_MODE.store(wire_mode, Ordering::Release);
+
+        // Pinned parts last: the list grows, and its button stays at the bottom.
         ui.separator();
         let pinned_parts = PINNED_PARTS
             .lock()
@@ -1414,24 +1433,6 @@ impl LogicNodeFilterTweak {
         );
         help_tip(ui, "Click, then pick one exact placed part. All of its Logic nodes remain visible regardless of other filters.");
 
-        ui.separator();
-        ui.text("Connection State");
-        let mut connectivity = CONNECTIVITY.load(Ordering::Acquire);
-        ui.radio_button("Any", &mut connectivity, CONNECTIVITY_ANY);
-        help_tip(ui, "Show nodes whether or not they currently have a wire.");
-        ui.same_line();
-        ui.radio_button("Connected", &mut connectivity, CONNECTIVITY_CONNECTED);
-        help_tip(
-            ui,
-            "Show only nodes used by at least one current Logic connection.",
-        );
-        ui.same_line();
-        ui.radio_button("Unconnected", &mut connectivity, CONNECTIVITY_UNCONNECTED);
-        help_tip(
-            ui,
-            "Show only nodes that currently have no Logic connection.",
-        );
-        CONNECTIVITY.store(connectivity, Ordering::Release);
     }
 }
 
@@ -1588,8 +1589,7 @@ impl Tweak for LogicNodeFilterTweak {
             ui.window("Logic Filter")
                 .opened(&mut open)
                 .position([520.0, 80.0], Condition::FirstUseEver)
-                .size([420.0, 390.0], Condition::FirstUseEver)
-                .size_constraints([340.0, 220.0], [720.0, 820.0])
+                .always_auto_resize(true)
                 .build(|| self.render_filter_window_contents(ui));
             if !open {
                 self.set_window_open(false);
@@ -1786,13 +1786,6 @@ mod tests {
         assert!(!wire_visibility(WIRES_CONTEXT, Some(false), Some(false)));
         assert!(wire_visibility(WIRES_FILTERED, None, Some(false)));
         assert!(wire_visibility(WIRES_ALL, Some(false), Some(false)));
-    }
-
-    #[test]
-    fn wire_mode_button_cycles_both_context_all() {
-        assert_eq!(next_wire_mode(WIRES_FILTERED), WIRES_CONTEXT);
-        assert_eq!(next_wire_mode(WIRES_CONTEXT), WIRES_ALL);
-        assert_eq!(next_wire_mode(WIRES_ALL), WIRES_FILTERED);
     }
 
     #[test]
