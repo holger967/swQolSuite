@@ -17,16 +17,18 @@ use retour::GenericDetour;
 use winapi::shared::minwindef::FALSE;
 use winapi::um::memoryapi::{ReadProcessMemory, VirtualAlloc, VirtualFree, VirtualProtect};
 use winapi::um::processthreadsapi::{FlushInstructionCache, GetCurrentProcess};
-use winapi::um::winnt::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE};
+use winapi::um::winnt::{
+    RtlLookupFunctionEntry, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ,
+    PAGE_READWRITE, PRUNTIME_FUNCTION,
+};
 
 use crate::tweaks::{DetourUntyped, MemoryRegionExt, Tweak, TweakConfig};
 
 const DEFAULT_ENABLED: bool = false;
 const LOGIC_EDITOR_MODE: i32 = 4;
-const EDITOR_MODE_OFFSET: usize = 0xe7c;
-const DRAG_SOURCE_NODE_OFFSET: usize = 0xb60;
-const DRAG_SOURCE_DATA_OFFSET: usize = 0xb68;
-const VEHICLE_OFFSET: usize = 0x13c8;
+// Field offsets inside the vehicle editor move whenever the game adds members
+// to it (1.15.28 moved all of them by 0x38), so they are read from the game's
+// own instructions at load time instead. See `EditorOffsets`.
 const NODE_LOGIC_TYPE_OFFSET: usize = 0x34;
 const VEHICLE_CONNECTIONS_OFFSET: usize = 0x50;
 const RING_DATA_OFFSET: usize = 0x00;
@@ -166,6 +168,60 @@ static PINNED_PARTS: Mutex<Vec<PinnedPart>> = Mutex::new(Vec::new());
 static CONNECTION_CACHE: Mutex<Option<ConnectionCache>> = Mutex::new(None);
 static EDITOR_LOGIC_UPDATE_ORIGINAL: OnceLock<EditorLogicUpdateFn> = OnceLock::new();
 static COMPONENT_LOOKUP: OnceLock<ComponentLookupFn> = OnceLock::new();
+static EDITOR_OFFSETS: OnceLock<EditorOffsets> = OnceLock::new();
+
+/// Vehicle editor field offsets, read from the game's code when the tweak loads.
+#[derive(Clone, Copy, Debug)]
+struct EditorOffsets {
+    /// Current editor mode (`LOGIC_EDITOR_MODE` in the Logic editor).
+    mode: usize,
+    /// Node the player started dragging a Logic wire from, or null.
+    drag_source_node: usize,
+    /// Position data of that node, as passed to the component lookup.
+    drag_source_data: usize,
+    /// Vehicle being edited.
+    vehicle: usize,
+}
+
+fn editor_offsets() -> Option<EditorOffsets> {
+    EDITOR_OFFSETS.get().copied()
+}
+
+/// Reads the 32-bit field offset encoded in an instruction such as
+/// `mov rax,[r15+0xb98]` and checks that it is a plausible editor field.
+fn read_field_offset(address: usize) -> anyhow::Result<usize> {
+    let bytes = read_bytes::<4>(address).context("reading field offset")?;
+    let value = read_i32(&bytes, 0).context("decoding field offset")?;
+    usize::try_from(value)
+        .ok()
+        .filter(|offset| (0x100..0x1_0000).contains(offset))
+        .with_context(|| format!("unexpected field offset {value:#x}"))
+}
+
+/// Returns the start of the game function containing `address`, using the
+/// unwind data every x64 function has, so no prologue pattern is needed.
+fn function_start(address: usize) -> anyhow::Result<usize> {
+    let mut image_base = 0_u64;
+    let mut entry = unsafe {
+        RtlLookupFunctionEntry(address as u64, &mut image_base, std::ptr::null_mut())
+    };
+    anyhow::ensure!(!entry.is_null(), "no unwind data for {address:#x}");
+    let image_base = usize::try_from(image_base)?;
+    // A function split into parts has "chained" entries pointing back to its
+    // first part. Follow them to the real start (normally zero or one step).
+    for _ in 0..8 {
+        let [begin, _end, unwind_info] = unsafe { entry.cast::<[u32; 3]>().read_unaligned() };
+        let info = image_base + unwind_info as usize;
+        let header = read_bytes::<4>(info).context("reading unwind data")?;
+        const UNW_FLAG_CHAININFO: u8 = 0x4;
+        if (header[0] >> 3) & UNW_FLAG_CHAININFO == 0 {
+            return Ok(image_base + begin as usize);
+        }
+        let code_slots = (usize::from(header[2]) + 1) & !1;
+        entry = (info + 4 + code_slots * 2) as PRUNTIME_FUNCTION;
+    }
+    anyhow::bail!("unwind chain too long for {address:#x}")
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -481,7 +537,7 @@ fn wire_bridge_code(visible: usize, hidden: usize) -> Vec<u8> {
     bytes
 }
 
-fn main_wire_bridge_code(visible: usize, hidden: usize) -> Vec<u8> {
+fn main_wire_bridge_code(visible: usize, hidden: usize, drag_source_node: u32) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(192);
 
     bytes.extend_from_slice(&[0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]);
@@ -506,8 +562,9 @@ fn main_wire_bridge_code(visible: usize, hidden: usize) -> Vec<u8> {
     // Preserve the native drag-source kind check replaced at the main wire
     // site. A mismatched active drag still skips this connection exactly as it
     // did before the filter was installed.
+    bytes.extend_from_slice(&[0x49, 0x8b, 0x87]); // mov rax,[r15+drag_source_node]
+    bytes.extend_from_slice(&drag_source_node.to_le_bytes());
     bytes.extend_from_slice(&[
-        0x49, 0x8b, 0x87, 0x60, 0x0b, 0x00, 0x00, // mov rax,[r15+0xb60]
         0x48, 0x85, 0xc0, // test rax,rax
         0x74, 0x14, // no active drag: jump to visible continuation
         0x44, 0x3b, 0x70, 0x34, // cmp r14d,[rax+0x34]
@@ -544,7 +601,7 @@ fn ring_signature(editor: *const u8) -> Option<RingSignature> {
     if editor.is_null() {
         return None;
     }
-    let vehicle = unsafe { read_pointer(editor, VEHICLE_OFFSET) };
+    let vehicle = unsafe { read_pointer(editor, editor_offsets()?.vehicle) };
     if vehicle == 0 {
         return None;
     }
@@ -704,10 +761,13 @@ fn wire_visibility(mode: u8, first: Option<bool>, second: Option<bool>) -> bool 
 }
 
 extern "fastcall" fn wire_visible(editor: *const u8, connection: *const u8) -> bool {
+    let Some(offsets) = editor_offsets() else {
+        return true;
+    };
     if editor.is_null() || connection.is_null() {
         return true;
     }
-    let vehicle = unsafe { read_pointer(editor, VEHICLE_OFFSET) };
+    let vehicle = unsafe { read_pointer(editor, offsets.vehicle) };
     if vehicle == 0 {
         return true;
     }
@@ -827,10 +887,9 @@ fn note_logic_input(editor: *mut u8) -> bool {
             }
         }
     }
-    let vehicle = if editor.is_null() {
-        0
-    } else {
-        unsafe { read_pointer(editor, VEHICLE_OFFSET) }
+    let vehicle = match editor_offsets() {
+        Some(offsets) if !editor.is_null() => unsafe { read_pointer(editor, offsets.vehicle) },
+        _ => 0,
     };
     if ACTIVE_VEHICLE.swap(vehicle, Ordering::AcqRel) != vehicle {
         if let Ok(mut pinned) = PINNED_PARTS.lock() {
@@ -842,15 +901,18 @@ fn note_logic_input(editor: *mut u8) -> bool {
 
 unsafe fn capture_pick(editor: *mut u8) {
     let pick_mode = PICK_MODE.load(Ordering::Acquire);
+    let Some(offsets) = editor_offsets() else {
+        return;
+    };
     if editor.is_null() || pick_mode == PICK_OFF {
         return;
     }
-    let node = read_pointer(editor, DRAG_SOURCE_NODE_OFFSET);
-    let vehicle = read_pointer(editor, VEHICLE_OFFSET);
+    let node = read_pointer(editor, offsets.drag_source_node);
+    let vehicle = read_pointer(editor, offsets.vehicle);
     if node == 0 || vehicle == 0 {
         return;
     }
-    let data = read_selection_at(editor, DRAG_SOURCE_DATA_OFFSET);
+    let data = read_selection_at(editor, offsets.drag_source_data);
     let Some(lookup) = COMPONENT_LOOKUP.get().copied() else {
         return;
     };
@@ -943,22 +1005,27 @@ extern "fastcall" fn editor_logic_update_hook(
         CONNECTION_REVISION.fetch_add(1, Ordering::AcqRel);
     }
 
-    if pick_armed && input_state_2 == 1 && !editor.is_null() {
-        // The native handler resolves the exact node before this point. Keep
-        // that result, then clear its temporary wire source.
-        unsafe {
-            capture_pick(editor);
-            write_pointer(editor, DRAG_SOURCE_NODE_OFFSET, 0);
+    if let Some(offsets) = editor_offsets() {
+        if pick_armed && input_state_2 == 1 && !editor.is_null() {
+            // The native handler resolves the exact node before this point. Keep
+            // that result, then clear its temporary wire source.
+            unsafe {
+                capture_pick(editor);
+                write_pointer(editor, offsets.drag_source_node, 0);
+            }
         }
     }
 }
 
 fn logic_editor_active() -> bool {
     let editor = EDITOR.load(Ordering::Acquire);
+    let Some(offsets) = editor_offsets() else {
+        return false;
+    };
     if editor == 0 {
         return false;
     }
-    let Some(address) = editor.checked_add(EDITOR_MODE_OFFSET) else {
+    let Some(address) = editor.checked_add(offsets.mode) else {
         return false;
     };
     read_bytes::<4>(address).and_then(|bytes| read_i32(&bytes, 0)) == Some(LOGIC_EDITOR_MODE)
@@ -1039,8 +1106,37 @@ fn help_tip(ui: &hudhook::imgui::Ui, text: &str) {
     }
 }
 
+/// Checks that the editor update compares the mode field with the Logic mode,
+/// i.e. that `LOGIC_EDITOR_MODE` is still the right number for this game build.
+fn ensure_logic_mode_check(function: usize, mode_offset: usize) -> anyhow::Result<()> {
+    const SEARCH_LENGTH: usize = 0x8000;
+    let mut code = vec![0_u8; SEARCH_LENGTH];
+    let mut copied = 0;
+    let succeeded = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            function as *const winapi::ctypes::c_void,
+            code.as_mut_ptr().cast(),
+            SEARCH_LENGTH,
+            &mut copied,
+        )
+    };
+    anyhow::ensure!(succeeded != FALSE, "reading Logic editor update code");
+    code.truncate(copied);
+
+    // cmp dword ptr [reg+mode_offset], LOGIC_EDITOR_MODE
+    let mut expected = u32::try_from(mode_offset)?.to_le_bytes().to_vec();
+    expected.push(u8::try_from(LOGIC_EDITOR_MODE)?);
+    let found = code.windows(2 + expected.len()).any(|window| {
+        window[0] == 0x83 && (0x80..0xc0).contains(&window[1]) && window[2..] == expected[..]
+    });
+    anyhow::ensure!(found, "Logic editor mode {LOGIC_EDITOR_MODE} check not found");
+    Ok(())
+}
+
 fn install_editor_detour(
     builder: &crate::tweaks::TweakBuilder<'_>,
+    drag_source_node: usize,
 ) -> anyhow::Result<GenericDetour<EditorLogicUpdateFn>> {
     #[rustfmt::skip]
     let component_lookup_pattern = generate_aob_pattern![
@@ -1059,20 +1155,71 @@ fn install_editor_detour(
         .set(unsafe { std::mem::transmute::<usize, ComponentLookupFn>(component_lookup_address) })
         .map_err(|_| anyhow::anyhow!("component lookup function was already initialized"))?;
 
-    // The frame-base displacement distinguishes otherwise identical prologues.
+    // The game's own node picking, which does what `capture_pick` does:
+    //   mov rbx,[r14+vehicle]
+    //   lea rdx,[r14+drag_source_data]
+    //   mov rcx,rbx
+    //   call component_lookup
     #[rustfmt::skip]
-    let editor_logic_update_pattern = generate_aob_pattern![
-        0x48, 0x8b, 0xc4,
-        0x55, 0x53, 0x56, 0x57,
-        0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-        0x48, 0x8d, 0xa8, 0xb8, 0xfb, 0xff, 0xff,
-        0x48, 0x81, 0xec, _, _, _, _,
-        0x0f, 0x29, 0x70, _
+    let node_pick_pattern = generate_aob_pattern![
+        0x49, 0x8b, 0x9e, _, _, _, _,
+        0x49, 0x8d, 0x96, _, _, _, _,
+        0x48, 0x8b, 0xcb,
+        0xe8, _, _, _, _
     ];
-    let editor_logic_update_address = builder
+    let node_pick_address = builder
         .region
-        .scan_aob_single(&editor_logic_update_pattern)
-        .context("finding vehicle editor Logic update function")?;
+        .scan_aob_single(&node_pick_pattern)
+        .context("finding Logic node pick code")?;
+    anyhow::ensure!(
+        branch_target(builder.region, node_pick_address + 17, &[0xe8])?
+            == component_lookup_address,
+        "Logic node pick code does not call the component lookup"
+    );
+
+    // Start of the editor input update. Before its Logic branch it forwards
+    // both input states in another mode:
+    //   cmp dword ptr [rcx+mode],9; jne ...; add rcx,...
+    //   mov eax,[rbp+input_state_2]; mov [rsp+30h],eax
+    //   mov eax,[rbp+input_state_1]; mov [rsp+28h],eax
+    #[rustfmt::skip]
+    let editor_update_pattern = generate_aob_pattern![
+        0x83, 0xb9, _, _, _, _, 0x09,
+        0x75, _,
+        0x48, 0x81, 0xc1, _, _, _, _,
+        0x8b, 0x85, _, _, _, _, 0x89, 0x44, 0x24, 0x30,
+        0x8b, 0x85, _, _, _, _, 0x89, 0x44, 0x24, 0x28
+    ];
+    let editor_update_code = builder
+        .region
+        .scan_aob_single(&editor_update_pattern)
+        .context("finding vehicle editor update function")?;
+    let editor_logic_update_address =
+        function_start(editor_update_code).context("finding vehicle editor update start")?;
+    anyhow::ensure!(
+        editor_update_code
+            .checked_sub(editor_logic_update_address)
+            .is_some_and(|distance| distance < 0x200),
+        "vehicle editor update start is too far from its mode check"
+    );
+
+    let offsets = EditorOffsets {
+        mode: read_field_offset(editor_update_code + 2)?,
+        drag_source_node,
+        drag_source_data: read_field_offset(node_pick_address + 10)?,
+        vehicle: read_field_offset(node_pick_address + 3)?,
+    };
+    // The drag source position data directly follows the drag source node
+    // pointer; a different layout means one of the patterns matched wrong code.
+    anyhow::ensure!(
+        offsets.drag_source_data == offsets.drag_source_node + 8,
+        "unexpected editor layout: {offsets:x?}"
+    );
+    ensure_logic_mode_check(editor_logic_update_address, offsets.mode)?;
+    EDITOR_OFFSETS
+        .set(offsets)
+        .map_err(|_| anyhow::anyhow!("editor offsets were already initialized"))?;
+
     let mut detour = unsafe {
         GenericDetour::new(
             std::mem::transmute::<usize, EditorLogicUpdateFn>(editor_logic_update_address),
@@ -1317,7 +1464,7 @@ impl Tweak for LogicNodeFilterTweak {
         ];
         #[rustfmt::skip]
         let main_wire_pattern = generate_aob_pattern![
-            0x49, 0x8b, 0x87, 0x60, 0x0b, 0x00, 0x00,
+            0x49, 0x8b, 0x87, _, _, _, _, // mov rax,[r15+drag_source_node]
             0x48, 0x85, 0xc0, 0x74, 0x0a,
             0x44, 0x3b, 0x70, 0x34,
             0x0f, 0x85, _, _, _, _
@@ -1360,6 +1507,8 @@ impl Tweak for LogicNodeFilterTweak {
             "invalid main wire continuation"
         );
         let wire_hidden = wire_gate_target(builder.region, wire_address)?;
+        let drag_source_node = read_field_offset(main_wire_address + 3)
+            .context("reading the editor's drag source offset")?;
 
         let render_bridge = ExecutableCode::new(&bridge_code(
             GateRegisters::Render,
@@ -1374,6 +1523,7 @@ impl Tweak for LogicNodeFilterTweak {
         let main_wire_bridge = ExecutableCode::new(&main_wire_bridge_code(
             main_wire_address + MAIN_WIRE_GATE_LENGTH,
             main_wire_hidden,
+            u32::try_from(drag_source_node)?,
         ))?;
         let wire_bridge = ExecutableCode::new(&wire_bridge_code(
             wire_address + WIRE_GATE_LENGTH,
@@ -1394,7 +1544,7 @@ impl Tweak for LogicNodeFilterTweak {
         );
 
         // Finish gate validation before enabling the editor hook.
-        let editor_logic_update_detour = install_editor_detour(builder)?;
+        let editor_logic_update_detour = install_editor_detour(builder, drag_source_node)?;
 
         Ok(Self {
             editor_logic_update_detour,
